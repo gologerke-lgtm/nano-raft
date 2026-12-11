@@ -1,7 +1,7 @@
-# NanoRaft — Zero-Dependency Node.js Distributed Consensus & Leader Election Engine
+# NanoRaft — Zero-Dependency Node.js Distributed Consensus Simulator
 
-A lightweight Raft consensus protocol simulator implementing multi-node leader election, quorum voting, log replication, and automatic leader failover in pure Node.js.
+A lightweight Raft consensus engine in pure Node.js implementing term-based leader election, log-up-to-date voting rules, majority-quorum log replication, and leader failover across network partitions.
 
 ## Architecture & Modules
-- **Raft Consensus Engine (`raft.js`)**: Models `FOLLOWER`, `CANDIDATE`, and `LEADER` state transitions, term-numbered `RequestVote` RPCs, majority quorum enforcement, `AppendEntries` log replication, and leader crash failover.
-- **Automated Regression Suite (`raft.test.js`)**: `node:test` verification covering quorum elections, minority partition safety, and crash failover recovery.
+- **Consensus Engine (`raft.js`)**: `RaftNode` state machine (`FOLLOWER`, `CANDIDATE`, `LEADER`), `RequestVote` & `AppendEntries` RPC handlers, and `RaftCluster` quorum coordinator.
+- **Automated Regression Suite (`raft.test.js`)**: `node:test` verification covering initial election, quorum commit advancement, and leader partition failover.

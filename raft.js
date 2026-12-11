@@ -1,121 +1,64 @@
 class RaftNode {
-  constructor(id, peerIds, clusterBus) {
+  constructor(id, peers = []) {
     this.id = id;
-    this.peerIds = peerIds;
-    this.bus = clusterBus;
-    this.state = 'FOLLOWER';
+    this.peers = peers;
+    this.state = "FOLLOWER";
     this.currentTerm = 0;
     this.votedFor = null;
+    this.leaderId = null;
     this.log = []; // [{ term, command }]
     this.commitIndex = -1;
-    this.alive = true;
-    this.lastHeartbeat = Date.now();
-    this.electionTimeoutMs = 150 + Math.floor(Math.random() * 150);
+    this.online = true;
+  }
+
+  lastLogIndex() {
+    return this.log.length - 1;
+  }
+
+  lastLogTerm() {
+    return this.log.length > 0 ? this.log[this.log.length - 1].term : 0;
   }
 
   receiveVoteRequest({ term, candidateId, lastLogIndex, lastLogTerm }) {
-    if (!this.alive) return { term: this.currentTerm, voteGranted: false };
-
+    if (!this.online) return { term: this.currentTerm, voteGranted: false };
     if (term > this.currentTerm) {
       this.currentTerm = term;
-      this.state = 'FOLLOWER';
+      this.state = "FOLLOWER";
       this.votedFor = null;
     }
-
-    const myLastIndex = this.log.length - 1;
-    const myLastTerm = myLastIndex >= 0 ? this.log[myLastIndex].term : 0;
     const logUpToDate =
-      lastLogTerm > myLastTerm || (lastLogTerm === myLastTerm && lastLogIndex >= myLastIndex);
+      lastLogTerm > this.lastLogTerm() ||
+      (lastLogTerm === this.lastLogTerm() && lastLogIndex >= this.lastLogIndex());
 
     if (term === this.currentTerm && (this.votedFor === null || this.votedFor === candidateId) && logUpToDate) {
       this.votedFor = candidateId;
-      this.lastHeartbeat = Date.now();
       return { term: this.currentTerm, voteGranted: true };
     }
     return { term: this.currentTerm, voteGranted: false };
   }
 
-  receiveAppendEntries({ term, leaderId, entries, leaderCommit }) {
-    if (!this.alive) return { term: this.currentTerm, success: false };
+  receiveAppendEntries({ term, leaderId, prevLogIndex, prevLogTerm, entries, leaderCommit }) {
+    if (!this.online) return { term: this.currentTerm, success: false };
     if (term < this.currentTerm) return { term: this.currentTerm, success: false };
 
     this.currentTerm = term;
-    this.state = 'FOLLOWER';
-    this.lastHeartbeat = Date.now();
+    this.state = "FOLLOWER";
+    this.leaderId = leaderId;
 
-    if (entries && entries.length > 0) {
-      this.log.push(...entries);
+    if (prevLogIndex >= 0) {
+      if (!this.log[prevLogIndex] || this.log[prevLogIndex].term !== prevLogTerm) {
+        return { term: this.currentTerm, success: false };
+      }
     }
+
+    if (entries.length > 0) {
+      this.log = this.log.slice(0, prevLogIndex + 1).concat(entries);
+    }
+
     if (leaderCommit > this.commitIndex) {
-      this.commitIndex = Math.min(leaderCommit, this.log.length - 1);
+      this.commitIndex = Math.min(leaderCommit, this.lastLogIndex());
     }
     return { term: this.currentTerm, success: true };
-  }
-
-  startElection() {
-    if (!this.alive) return false;
-    this.state = 'CANDIDATE';
-    this.currentTerm += 1;
-    this.votedFor = this.id;
-    this.lastHeartbeat = Date.now();
-
-    let votes = 1;
-    const lastLogIndex = this.log.length - 1;
-    const lastLogTerm = lastLogIndex >= 0 ? this.log[lastLogIndex].term : 0;
-
-    for (const peerId of this.peerIds) {
-      const res = this.bus.sendVoteRequest(peerId, {
-        term: this.currentTerm,
-        candidateId: this.id,
-        lastLogIndex,
-        lastLogTerm,
-      });
-      if (res.term > this.currentTerm) {
-        this.currentTerm = res.term;
-        this.state = 'FOLLOWER';
-        this.votedFor = null;
-        return false;
-      }
-      if (res.voteGranted) votes += 1;
-    }
-
-    const quorum = Math.floor((this.peerIds.length + 1) / 2) + 1;
-    if (votes >= quorum && this.state === 'CANDIDATE') {
-      this.state = 'LEADER';
-      this.broadcastAppendEntries([]);
-      return true;
-    }
-    return false;
-  }
-
-  proposeCommand(command) {
-    if (!this.alive || this.state !== 'LEADER') {
-      throw new Error(`Node ${this.id} is not the active LEADER`);
-    }
-    const entry = { term: this.currentTerm, command };
-    this.log.push(entry);
-    const acks = this.broadcastAppendEntries([entry]);
-    const quorum = Math.floor((this.peerIds.length + 1) / 2) + 1;
-    if (acks >= quorum) {
-      this.commitIndex = this.log.length - 1;
-      this.broadcastAppendEntries([]); // Propagate updated commitIndex
-      return true;
-    }
-    return false;
-  }
-
-  broadcastAppendEntries(entries) {
-    let acks = 1;
-    for (const peerId of this.peerIds) {
-      const res = this.bus.sendAppendEntries(peerId, {
-        term: this.currentTerm,
-        leaderId: this.id,
-        entries,
-        leaderCommit: this.commitIndex,
-      });
-      if (res.success) acks += 1;
-    }
-    return acks;
   }
 }
 
@@ -124,55 +67,113 @@ class RaftCluster {
     this.nodes = new Map();
     for (const id of nodeIds) {
       const peers = nodeIds.filter((p) => p !== id);
-      this.nodes.set(id, new RaftNode(id, peers, this));
+      this.nodes.set(id, new RaftNode(id, peers));
     }
   }
 
-  sendVoteRequest(targetId, payload) {
-    return this.nodes.get(targetId).receiveVoteRequest(payload);
+  quorum() {
+    return Math.floor(this.nodes.size / 2) + 1;
   }
 
-  sendAppendEntries(targetId, payload) {
-    return this.nodes.get(targetId).receiveAppendEntries(payload);
-  }
+  elect(candidateId) {
+    const candidate = this.nodes.get(candidateId);
+    if (!candidate || !candidate.online) return false;
 
-  getLeader() {
-    for (const node of this.nodes.values()) {
-      if (node.alive && node.state === 'LEADER') return node;
+    candidate.state = "CANDIDATE";
+    candidate.currentTerm += 1;
+    candidate.votedFor = candidate.id;
+    let votes = 1;
+
+    for (const peerId of candidate.peers) {
+      const peer = this.nodes.get(peerId);
+      const res = peer.receiveVoteRequest({
+        term: candidate.currentTerm,
+        candidateId: candidate.id,
+        lastLogIndex: candidate.lastLogIndex(),
+        lastLogTerm: candidate.lastLogTerm(),
+      });
+      if (res.term > candidate.currentTerm) {
+        candidate.currentTerm = res.term;
+        candidate.state = "FOLLOWER";
+        candidate.votedFor = null;
+        return false;
+      }
+      if (res.voteGranted) votes += 1;
     }
-    return null;
+
+    if (votes >= this.quorum()) {
+      candidate.state = "LEADER";
+      candidate.leaderId = candidate.id;
+      this.replicate(candidate.id, []);
+      return true;
+    }
+    candidate.state = "FOLLOWER";
+    return false;
   }
 
-  statusTable() {
-    return Array.from(this.nodes.values()).map((n) => ({
-      node: n.id,
-      alive: n.alive,
-      state: n.alive ? n.state : 'CRASHED',
-      term: n.currentTerm,
-      logLen: n.log.length,
-      commitIdx: n.commitIndex,
-    }));
+  replicate(leaderId, newEntries = []) {
+    const leader = this.nodes.get(leaderId);
+    if (!leader || !leader.online || leader.state !== "LEADER") {
+      throw new Error(`Node ${leaderId} is not an active leader`);
+    }
+
+    const prevLogIndex = leader.lastLogIndex();
+    const prevLogTerm = leader.lastLogTerm();
+    const formatted = newEntries.map((command) => ({ term: leader.currentTerm, command }));
+    leader.log.push(...formatted);
+
+    let acks = 1;
+    for (const peerId of leader.peers) {
+      const peer = this.nodes.get(peerId);
+      const res = peer.receiveAppendEntries({
+        term: leader.currentTerm,
+        leaderId: leader.id,
+        prevLogIndex,
+        prevLogTerm,
+        entries: formatted,
+        leaderCommit: leader.commitIndex,
+      });
+      if (res.success) acks += 1;
+    }
+
+    if (acks >= this.quorum() && formatted.length > 0) {
+      leader.commitIndex = leader.lastLogIndex();
+      for (const peerId of leader.peers) {
+        const peer = this.nodes.get(peerId);
+        peer.receiveAppendEntries({
+          term: leader.currentTerm,
+          leaderId: leader.id,
+          prevLogIndex: leader.lastLogIndex(),
+          prevLogTerm: leader.lastLogTerm(),
+          entries: [],
+          leaderCommit: leader.commitIndex,
+        });
+      }
+    }
+    return acks >= this.quorum();
   }
 }
 
 if (require.main === module) {
-  const cluster = new RaftCluster(['node-1', 'node-2', 'node-3', 'node-4', 'node-5']);
+  const cluster = new RaftCluster(["node-1", "node-2", "node-3", "node-4", "node-5"]);
+  cluster.elect("node-1");
+  cluster.replicate("node-1", ["SET x=42", "SET y=99"]);
 
-  // 1. Elect node-1 as initial leader in Term 1
-  cluster.nodes.get('node-1').startElection();
-  cluster.getLeader().proposeCommand('SET balance=5000');
-  cluster.getLeader().proposeCommand('SET tier=enterprise');
+  // Partition node-1 and elect node-2 in term 2
+  cluster.nodes.get("node-1").online = false;
+  cluster.elect("node-2");
+  cluster.replicate("node-2", ["SET z=7"]);
 
-  console.log('1. Cluster after Term 1 election & 2 replicated log commits:');
-  console.table(cluster.statusTable());
-
-  // 2. Crash node-1 -> node-3 detects timeout and wins Term 2 quorum election
-  cluster.nodes.get('node-1').alive = false;
-  cluster.nodes.get('node-3').startElection();
-  cluster.getLeader().proposeCommand('SET failover=verified');
-
-  console.log('\n2. Cluster after node-1 crash & Term 2 failover election on node-3:');
-  console.table(cluster.statusTable());
+  console.table(
+    Array.from(cluster.nodes.values()).map((n) => ({
+      id: n.id,
+      online: n.online,
+      state: n.state,
+      term: n.currentTerm,
+      commitIndex: n.commitIndex,
+      logLength: n.log.length,
+    }))
+  );
 }
 
 module.exports = { RaftNode, RaftCluster };
